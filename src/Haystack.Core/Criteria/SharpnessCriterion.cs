@@ -101,6 +101,14 @@ public sealed record SharpnessTileMap
 public sealed class SharpnessCriterion : IImageCriterion
 {
     public const string CriterionIdentifier = "sharpness";
+
+    /// <summary>
+    /// Conservative default minimum raw sharpness score for UI workflows.
+    /// Tuned for AF-box + halo scoring on RAW frames (NoAutoBright), rejecting flat
+    /// and severely out-of-focus shots while preserving low-contrast / shallow-DOF subjects.
+    /// </summary>
+    public const double DefaultMinRawScore = 1.5;
+
     private const string SmoothedLuminanceCacheKey = "haystack.luminance.smoothed3x3";
     private const double MetricScale = 10_000.0;
 

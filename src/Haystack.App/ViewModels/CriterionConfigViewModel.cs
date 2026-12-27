@@ -8,12 +8,18 @@ public sealed class CriterionConfigViewModel : ViewModelBase
     private double? _minRawScore;
     private readonly Action _onChanged;
 
-    public CriterionConfigViewModel(string id, string displayName, string description, Action onChanged)
+    public CriterionConfigViewModel(
+        string id,
+        string displayName,
+        string description,
+        Action onChanged,
+        double? initialMinRawScore = null)
     {
         Id = id;
         DisplayName = displayName;
         Description = description;
         _onChanged = onChanged;
+        _minRawScore = initialMinRawScore;
     }
 
     public string Id { get; }

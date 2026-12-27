@@ -20,6 +20,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     private SessionReport? _baseReport;
     private CancellationTokenSource? _cts;
     private bool _suppressReGroup;
+    private bool _syncingMinScore;
+    private CriterionConfigViewModel? _sharpnessConfig;
 
     private string _inputDirectory = "";
     private string _statusText = "Open a folder containing Canon RAW (.CR2/.CR3) files to begin.";
@@ -34,7 +36,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     private int _maxHashDistance = 12;
     private int _topPerBurst = 1;
     private string _minBurstPctText = "";
-    private string _minSharpnessText = "";
+    private bool _isMinScoreEnabled = true;
+    private double _minSharpness = SharpnessCriterion.DefaultMinRawScore;
 
     private bool _showKeepersOnly;
     private bool _showHeatmap;
@@ -61,7 +64,21 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         foreach (var id in registry.RegisteredIds)
         {
             var c = registry.Create(id);
-            CriteriaConfigs.Add(new CriterionConfigViewModel(c.Id, c.DisplayName, c.Description, ReApplyGroupingAndSelection));
+            bool isSharpness = string.Equals(c.Id, SharpnessCriterion.CriterionIdentifier, StringComparison.OrdinalIgnoreCase);
+            var cfg = new CriterionConfigViewModel(
+                c.Id,
+                c.DisplayName,
+                c.Description,
+                ReApplyGroupingAndSelection,
+                initialMinRawScore: isSharpness ? _minSharpness : null);
+
+            if (isSharpness)
+            {
+                _sharpnessConfig = cfg;
+                cfg.PropertyChanged += OnSharpnessConfigPropertyChanged;
+            }
+
+            CriteriaConfigs.Add(cfg);
         }
 
         // If user has test_data next to the solution while developing, prefill the path box only (no auto-scan).
@@ -192,15 +209,78 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         }
     }
 
-    public string MinSharpnessText
+    public bool IsMinScoreEnabled
     {
-        get => _minSharpnessText;
+        get => _isMinScoreEnabled;
         set
         {
-            if (SetProperty(ref _minSharpnessText, value))
+            if (SetProperty(ref _isMinScoreEnabled, value))
             {
-                ReApplyGroupingAndSelection();
+                PushMinScoreToSharpnessConfig();
             }
+        }
+    }
+
+    public double MinSharpness
+    {
+        get => _minSharpness;
+        set
+        {
+            double clamped = Math.Max(0, value);
+            if (SetProperty(ref _minSharpness, clamped) && _isMinScoreEnabled)
+            {
+                PushMinScoreToSharpnessConfig();
+            }
+        }
+    }
+
+    private double? EffectiveMinSharpness => _isMinScoreEnabled ? _minSharpness : null;
+
+    private void PushMinScoreToSharpnessConfig()
+    {
+        if (_sharpnessConfig is null || _syncingMinScore)
+        {
+            return;
+        }
+
+        _syncingMinScore = true;
+        try
+        {
+            _sharpnessConfig.MinRawScore = EffectiveMinSharpness;
+        }
+        finally
+        {
+            _syncingMinScore = false;
+        }
+    }
+
+    private void OnSharpnessConfigPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(CriterionConfigViewModel.MinRawScore) || _syncingMinScore || _sharpnessConfig is null)
+        {
+            return;
+        }
+
+        _syncingMinScore = true;
+        try
+        {
+            double? raw = _sharpnessConfig.MinRawScore;
+            if (raw.HasValue)
+            {
+                _minSharpness = Math.Max(0, raw.Value);
+                _isMinScoreEnabled = true;
+                RaisePropertyChanged(nameof(MinSharpness));
+                RaisePropertyChanged(nameof(IsMinScoreEnabled));
+            }
+            else if (_isMinScoreEnabled)
+            {
+                _isMinScoreEnabled = false;
+                RaisePropertyChanged(nameof(IsMinScoreEnabled));
+            }
+        }
+        finally
+        {
+            _syncingMinScore = false;
         }
     }
 
@@ -644,7 +724,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             replacements,
             BuildBurstOptions(),
             BuildSelectionOptions(),
-            ParseOptionalDouble(MinSharpnessText),
+            EffectiveMinSharpness,
             _manualOverrides,
             criterionOverrides);
 
@@ -658,13 +738,16 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         {
             PrimaryCriterionId = SharpnessCriterion.CriterionIdentifier
         };
-        pipeline.Add(new SharpnessCriterion(new SharpnessOptions
-        {
-            ScoringMode = SelectedScoringMode,
-            FocusRegionHalo = FocusRegionHalo,
-            IncludeTileMap = true,
-            MinRawScore = ParseOptionalDouble(MinSharpnessText)
-        }));
+        pipeline.Add(
+            new SharpnessCriterion(new SharpnessOptions
+            {
+                ScoringMode = SelectedScoringMode,
+                FocusRegionHalo = FocusRegionHalo,
+                IncludeTileMap = true,
+                MinRawScore = EffectiveMinSharpness
+            }),
+            weight: _sharpnessConfig?.Weight ?? 1.0,
+            isRequiredGate: _sharpnessConfig?.IsRequiredGate ?? true);
         return pipeline;
     }
 
@@ -742,7 +825,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             _baseReport,
             BuildBurstOptions(),
             BuildSelectionOptions(),
-            ParseOptionalDouble(MinSharpnessText),
+            minPrimaryRawScore: null,
             _manualOverrides,
             criterionOverrides);
 
