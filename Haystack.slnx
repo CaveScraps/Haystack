@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Haystack.App/Haystack.App.csproj" />
+    <Project Path="src/Haystack.Cli/Haystack.Cli.csproj" />
+    <Project Path="src/Haystack.Core/Haystack.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Haystack.Tests/Haystack.Tests.csproj" />
+  </Folder>
+</Solution>

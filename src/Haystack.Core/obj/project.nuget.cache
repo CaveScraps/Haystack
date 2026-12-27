@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "dgSpecHash": "JK8G/Lsl11U=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\Chris\\Code\\Haystack\\src\\Haystack.Core\\Haystack.Core.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\Chris\\.nuget\\packages\\metadataextractor\\2.10.0\\metadataextractor.2.10.0.nupkg.sha512",
+    "C:\\Users\\Chris\\.nuget\\packages\\sdcb.libraw\\0.21.1.7\\sdcb.libraw.0.21.1.7.nupkg.sha512",
+    "C:\\Users\\Chris\\.nuget\\packages\\sdcb.libraw.runtime.win64\\0.21.1\\sdcb.libraw.runtime.win64.0.21.1.nupkg.sha512",
+    "C:\\Users\\Chris\\.nuget\\packages\\xmpcore\\6.1.10.1\\xmpcore.6.1.10.1.nupkg.sha512"
+  ],
+  "logs": []
+}
