@@ -4,12 +4,14 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Haystack.Core.Criteria;
+using Haystack.Core.Models;
 
 namespace Haystack.App.Controls;
 
 /// <summary>
 /// Cross-platform Avalonia image loupe with cursor-centered zoom, drag pan,
-/// optional sharpness tile heatmap overlay, and synchronized view state for side-by-side compare.
+/// optional sharpness tile heatmap overlay, draggable AF target box with smooth halo ring,
+/// and synchronized view state for side-by-side compare.
 /// </summary>
 public sealed class LoupeImageView : Control
 {
@@ -22,18 +24,43 @@ public sealed class LoupeImageView : Control
     public static readonly StyledProperty<bool> ShowHeatmapProperty =
         AvaloniaProperty.Register<LoupeImageView, bool>(nameof(ShowHeatmap));
 
+    public static readonly StyledProperty<IReadOnlyList<FocusRegion>?> FocusRegionsProperty =
+        AvaloniaProperty.Register<LoupeImageView, IReadOnlyList<FocusRegion>?>(nameof(FocusRegions));
+
+    public static readonly StyledProperty<bool> ShowFocusBoxProperty =
+        AvaloniaProperty.Register<LoupeImageView, bool>(nameof(ShowFocusBox), defaultValue: true);
+
+    public static readonly StyledProperty<double> FocusHaloProperty =
+        AvaloniaProperty.Register<LoupeImageView, double>(nameof(FocusHalo), defaultValue: 0.75);
+
     public static readonly StyledProperty<double> ZoomFactorProperty =
         AvaloniaProperty.Register<LoupeImageView, double>(nameof(ZoomFactor), defaultValue: 1.0);
 
     public static readonly StyledProperty<Vector> NormalizedPanProperty =
         AvaloniaProperty.Register<LoupeImageView, Vector>(nameof(NormalizedPan), defaultValue: new Vector(0, 0));
 
-    private bool _isDragging;
+    private static readonly Cursor MoveCursor = new(StandardCursorType.SizeAll);
+    private static readonly Cursor DefaultCursor = Cursor.Default;
+
+    private bool _isPanning;
     private Point _lastDragPos;
+
+    private bool _isDraggingFocusBox;
+    private FocusRegion? _draggedRegion;
+    private Vector _dragCenterOffsetNorm;
+    private bool _isHoveringFocusBox;
 
     static LoupeImageView()
     {
-        AffectsRender<LoupeImageView>(SourceProperty, TileMapProperty, ShowHeatmapProperty, ZoomFactorProperty, NormalizedPanProperty);
+        AffectsRender<LoupeImageView>(
+            SourceProperty,
+            TileMapProperty,
+            ShowHeatmapProperty,
+            FocusRegionsProperty,
+            ShowFocusBoxProperty,
+            FocusHaloProperty,
+            ZoomFactorProperty,
+            NormalizedPanProperty);
     }
 
     public LoupeImageView()
@@ -42,6 +69,7 @@ public sealed class LoupeImageView : Control
     }
 
     public event Action<double, Vector>? ViewTransformChanged;
+    public event Action<FocusRegion>? FocusRegionMoved;
 
     public Bitmap? Source
     {
@@ -59,6 +87,24 @@ public sealed class LoupeImageView : Control
     {
         get => GetValue(ShowHeatmapProperty);
         set => SetValue(ShowHeatmapProperty, value);
+    }
+
+    public IReadOnlyList<FocusRegion>? FocusRegions
+    {
+        get => GetValue(FocusRegionsProperty);
+        set => SetValue(FocusRegionsProperty, value);
+    }
+
+    public bool ShowFocusBox
+    {
+        get => GetValue(ShowFocusBoxProperty);
+        set => SetValue(ShowFocusBoxProperty, value);
+    }
+
+    public double FocusHalo
+    {
+        get => GetValue(FocusHaloProperty);
+        set => SetValue(FocusHaloProperty, Math.Max(0.0, value));
     }
 
     public double ZoomFactor
@@ -119,6 +165,15 @@ public sealed class LoupeImageView : Control
         {
             DrawHeatmapOverlay(context, destRect, TileMap);
         }
+
+        if (ShowFocusBox)
+        {
+            var regions = _draggedRegion is not null ? [_draggedRegion] : FocusRegions;
+            if (regions is { Count: > 0 })
+            {
+                DrawFocusRegions(context, destRect, regions, FocusHalo, _isHoveringFocusBox || _isDraggingFocusBox);
+            }
+        }
     }
 
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
@@ -140,17 +195,40 @@ public sealed class LoupeImageView : Control
     {
         base.OnPointerPressed(e);
 
-        if (e.ClickCount == 2 && e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        var point = e.GetCurrentPoint(this);
+        if (!point.Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        var pos = e.GetPosition(this);
+
+        if (e.ClickCount == 2)
         {
             ToggleZoom100();
             e.Handled = true;
             return;
         }
 
-        if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed && ZoomFactor > 1.01)
+        // Check if the user grabbed the AF target box to drag it to a new subject position.
+        if (ShowFocusBox && TryGetCurrentImageRect(out var imgRect) && TryHitTestFocusBox(pos, imgRect, out var hitRegion))
         {
-            _isDragging = true;
-            _lastDragPos = e.GetPosition(this);
+            double nx = (pos.X - imgRect.X) / imgRect.Width;
+            double ny = (pos.Y - imgRect.Y) / imgRect.Height;
+            _dragCenterOffsetNorm = new Vector(hitRegion.CenterX - nx, hitRegion.CenterY - ny);
+            _draggedRegion = hitRegion;
+            _isDraggingFocusBox = true;
+            Cursor = MoveCursor;
+            e.Pointer.Capture(this);
+            InvalidateVisual();
+            e.Handled = true;
+            return;
+        }
+
+        if (ZoomFactor > 1.01)
+        {
+            _isPanning = true;
+            _lastDragPos = pos;
             e.Pointer.Capture(this);
             e.Handled = true;
         }
@@ -159,32 +237,115 @@ public sealed class LoupeImageView : Control
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (!_isDragging || Bounds.Width <= 0 || Bounds.Height <= 0)
+        var pos = e.GetPosition(this);
+
+        if (_isDraggingFocusBox && _draggedRegion is not null && TryGetCurrentImageRect(out var imgRect))
         {
+            double nx = ((pos.X - imgRect.X) / imgRect.Width) + _dragCenterOffsetNorm.X;
+            double ny = ((pos.Y - imgRect.Y) / imgRect.Height) + _dragCenterOffsetNorm.Y;
+            double halfW = _draggedRegion.Width * 0.5;
+            double halfH = _draggedRegion.Height * 0.5;
+
+            _draggedRegion = _draggedRegion with
+            {
+                CenterX = Math.Clamp(nx, halfW, 1.0 - halfW),
+                CenterY = Math.Clamp(ny, halfH, 1.0 - halfH),
+                IsInFocus = true,
+                IsSelected = true,
+                Source = "Manual target"
+            };
+            InvalidateVisual();
+            e.Handled = true;
             return;
         }
 
-        var cur = e.GetPosition(this);
-        var delta = cur - _lastDragPos;
-        _lastDragPos = cur;
+        if (_isPanning && Bounds.Width > 0 && Bounds.Height > 0)
+        {
+            var delta = pos - _lastDragPos;
+            _lastDragPos = pos;
 
-        double maxPan = Math.Max(0, (ZoomFactor - 1.0) * 0.5);
-        double nx = Math.Clamp(NormalizedPan.X + (delta.X / Bounds.Width), -maxPan, maxPan);
-        double ny = Math.Clamp(NormalizedPan.Y + (delta.Y / Bounds.Height), -maxPan, maxPan);
+            double maxPan = Math.Max(0, (ZoomFactor - 1.0) * 0.5);
+            double nx = Math.Clamp(NormalizedPan.X + (delta.X / Bounds.Width), -maxPan, maxPan);
+            double ny = Math.Clamp(NormalizedPan.Y + (delta.Y / Bounds.Height), -maxPan, maxPan);
 
-        SetView(ZoomFactor, new Vector(nx, ny), notify: true);
-        e.Handled = true;
+            SetView(ZoomFactor, new Vector(nx, ny), notify: true);
+            e.Handled = true;
+            return;
+        }
+
+        // Update hover affordance when pointing over the draggable AF box.
+        bool hovering = ShowFocusBox && TryGetCurrentImageRect(out var rect) && TryHitTestFocusBox(pos, rect, out _);
+        if (hovering != _isHoveringFocusBox)
+        {
+            _isHoveringFocusBox = hovering;
+            Cursor = hovering ? MoveCursor : DefaultCursor;
+            InvalidateVisual();
+        }
     }
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        if (_isDragging)
+
+        if (_isDraggingFocusBox)
         {
-            _isDragging = false;
+            var moved = _draggedRegion;
+            _isDraggingFocusBox = false;
+            _draggedRegion = null;
+            e.Pointer.Capture(null);
+            InvalidateVisual();
+            e.Handled = true;
+
+            if (moved is not null)
+            {
+                FocusRegionMoved?.Invoke(moved);
+            }
+            return;
+        }
+
+        if (_isPanning)
+        {
+            _isPanning = false;
             e.Pointer.Capture(null);
             e.Handled = true;
         }
+    }
+
+    private bool TryGetCurrentImageRect(out Rect imageRect)
+    {
+        var bmp = Source;
+        if (bmp is null || bmp.PixelSize.Width <= 0 || bmp.PixelSize.Height <= 0 || Bounds.Width <= 0 || Bounds.Height <= 0)
+        {
+            imageRect = default;
+            return false;
+        }
+
+        imageRect = ComputeDestinationRect(bmp.PixelSize, Bounds.Size, ZoomFactor, NormalizedPan);
+        return imageRect.Width > 0 && imageRect.Height > 0;
+    }
+
+    private bool TryHitTestFocusBox(Point pos, Rect imageRect, out FocusRegion hitRegion)
+    {
+        hitRegion = null!;
+        var regions = FocusRegions;
+        if (regions is null || regions.Count == 0)
+        {
+            return false;
+        }
+
+        // Small grab slack makes narrow AF boxes easy to pick up.
+        const double slack = 6.0;
+        foreach (var r in regions)
+        {
+            var rect = ToScreenRect(imageRect, r).Inflate(slack);
+            if (rect.Contains(pos))
+            {
+                hitRegion = r;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void SetView(double zoom, Vector pan, bool notify)
@@ -217,6 +378,12 @@ public sealed class LoupeImageView : Control
         return new Rect(x, y, drawW, drawH);
     }
 
+    private static Rect ToScreenRect(Rect imageRect, FocusRegion r) => new(
+        imageRect.X + (r.Left * imageRect.Width),
+        imageRect.Y + (r.Top * imageRect.Height),
+        r.Width * imageRect.Width,
+        r.Height * imageRect.Height);
+
     private static void DrawHeatmapOverlay(DrawingContext context, Rect imageRect, SharpnessTileMap map)
     {
         if (map.Columns <= 0 || map.Rows <= 0 || map.MaxScore <= 1e-6)
@@ -246,7 +413,6 @@ public sealed class LoupeImageView : Control
 
                 if (isTop)
                 {
-                    // Always fill scored top-10% tiles green so the most important squares are unmistakably the greenest.
                     byte alpha = (byte)Math.Clamp(65.0 + (norm * 60.0), 65, 125);
                     context.FillRectangle(new SolidColorBrush(Color.FromArgb(alpha, 34, 197, 94)), rect);
                     context.DrawRectangle(null, topPen, rect.Deflate(0.75));
@@ -266,6 +432,38 @@ public sealed class LoupeImageView : Control
 
                     context.DrawRectangle(null, gridPen, rect);
                 }
+            }
+        }
+    }
+
+    private static void DrawFocusRegions(
+        DrawingContext context,
+        Rect imageRect,
+        IReadOnlyList<FocusRegion> regions,
+        double haloFraction,
+        bool highlightInteractive)
+    {
+        var primaryColor = Color.FromArgb(245, 56, 189, 248);
+        var primaryPen = new Pen(new SolidColorBrush(primaryColor), highlightInteractive ? 2.8 : 2.2);
+        var haloPen = new Pen(new SolidColorBrush(Color.FromArgb(145, 56, 189, 248)), 1.3, dashStyle: DashStyle.Dash);
+        var hoverFill = highlightInteractive ? new SolidColorBrush(Color.FromArgb(30, 56, 189, 248)) : null;
+
+        foreach (var r in regions)
+        {
+            if (haloFraction > 0)
+            {
+                var outer = r.WithPadding(haloFraction);
+                context.DrawRectangle(null, haloPen, ToScreenRect(imageRect, outer));
+            }
+
+            var rect = ToScreenRect(imageRect, r);
+            context.DrawRectangle(hoverFill, primaryPen, rect);
+
+            // Subtle corner center dot makes dragging affordance obvious when hovered/dragged.
+            if (highlightInteractive)
+            {
+                var center = rect.Center;
+                context.DrawEllipse(new SolidColorBrush(primaryColor), null, center, 3.0, 3.0);
             }
         }
     }

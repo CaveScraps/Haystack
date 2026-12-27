@@ -257,4 +257,64 @@ public sealed class SessionAnalyzer
             Evaluations = finalEvaluations
         };
     }
+
+    /// <summary>
+    /// Re-evaluates a single already-decoded image (for example, after dragging the AF target box or adjusting halo)
+    /// while preserving existing metadata such as capture timestamp and perceptual hash.
+    /// </summary>
+    public ImageEvaluation EvaluateDecoded(
+        ImageEvaluation existing,
+        DecodedImage decodedImage,
+        IReadOnlyList<FocusRegion>? overrideFocusRegions = null)
+    {
+        var meta = existing.Metadata ?? decodedImage.Metadata;
+        if (overrideFocusRegions is not null)
+        {
+            meta = meta with { FocusRegions = overrideFocusRegions };
+        }
+
+        var patchedImage = DecodedImage.FromLuminance(
+            decodedImage.Width,
+            decodedImage.Height,
+            decodedImage.Luminance,
+            meta,
+            decodedImage.SourceFilePath,
+            decodedImage.Rgb8);
+
+        var context = new CriterionContext
+        {
+            Asset = existing.Asset,
+            Image = patchedImage
+        };
+
+        return _pipeline.Evaluate(context) with
+        {
+            PerceptualHash = existing.PerceptualHash
+        };
+    }
+
+    /// <summary>
+    /// Replaces one or more evaluations in a session report and re-runs grouping/selection instantly.
+    /// </summary>
+    public static SessionReport ReplaceEvaluations(
+        SessionReport existing,
+        IReadOnlyDictionary<string, ImageEvaluation> replacements,
+        BurstGroupingOptions burstOptions,
+        SelectionOptions selectionOptions,
+        double? minPrimaryRawScore = null,
+        IReadOnlyDictionary<string, bool>? manualOverrides = null,
+        IReadOnlyDictionary<string, (double Weight, bool IsRequiredGate, bool Enabled, double? MinRawScore)>? criterionOverrides = null)
+    {
+        var merged = existing.Evaluations
+            .Select(e => replacements.TryGetValue(e.Asset.Id, out var rep) ? rep : e)
+            .ToList();
+
+        return ReGroupAndSelect(
+            existing with { Evaluations = merged },
+            burstOptions,
+            selectionOptions,
+            minPrimaryRawScore,
+            manualOverrides,
+            criterionOverrides);
+    }
 }

@@ -17,6 +17,30 @@ public sealed partial class MainWindow : Window
 
         CompareLeftLoupe.ViewTransformChanged += (zoom, pan) => SyncLoupes(CompareRightLoupe, zoom, pan);
         CompareRightLoupe.ViewTransformChanged += (zoom, pan) => SyncLoupes(CompareLeftLoupe, zoom, pan);
+
+        PrimaryLoupe.FocusRegionMoved += async region =>
+        {
+            if (Vm is not null)
+            {
+                await Vm.MoveFocusRegionAsync(Vm.SelectedPhoto, region);
+            }
+        };
+
+        CompareLeftLoupe.FocusRegionMoved += async region =>
+        {
+            if (Vm is not null)
+            {
+                await Vm.MoveFocusRegionAsync(Vm.SelectedPhoto, region);
+            }
+        };
+
+        CompareRightLoupe.FocusRegionMoved += async region =>
+        {
+            if (Vm is not null)
+            {
+                await Vm.MoveFocusRegionAsync(Vm.ComparePhoto, region);
+            }
+        };
     }
 
     private MainWindowViewModel? Vm => DataContext as MainWindowViewModel;
@@ -74,6 +98,30 @@ public sealed partial class MainWindow : Window
     private void OnMarkSkipClick(object? sender, RoutedEventArgs e) => Vm?.SetManualOverride(Vm.SelectedPhoto, keep: false);
 
     private void OnClearOverridesClick(object? sender, RoutedEventArgs e) => Vm?.ClearManualOverrides();
+
+    private async void OnApplyTargetToBurstClick(object? sender, RoutedEventArgs e)
+    {
+        if (Vm is not null)
+        {
+            await Vm.ApplyTargetToBurstAsync();
+        }
+    }
+
+    private async void OnResetTargetClick(object? sender, RoutedEventArgs e)
+    {
+        if (Vm is not null)
+        {
+            await Vm.ResetFocusTargetAsync();
+        }
+    }
+
+    private async void OnPlaceTargetClick(object? sender, RoutedEventArgs e)
+    {
+        if (Vm is not null)
+        {
+            await Vm.PlaceManualTargetAsync();
+        }
+    }
 
     private void OnToggleZoomClick(object? sender, RoutedEventArgs e)
     {
@@ -187,6 +235,10 @@ public sealed partial class MainWindow : Window
                 break;
             case Key.H:
                 Vm.ShowHeatmap = !Vm.ShowHeatmap;
+                e.Handled = true;
+                break;
+            case Key.F:
+                Vm.ShowFocusBox = !Vm.ShowFocusBox;
                 e.Handled = true;
                 break;
             case Key.C:

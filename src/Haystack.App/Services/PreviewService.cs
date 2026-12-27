@@ -9,16 +9,22 @@ using Haystack.Core.Models;
 namespace Haystack.App.Services;
 
 /// <summary>
-/// Provides fast embedded RAW preview thumbnails and full-resolution loupe images,
-/// plus on-demand decoded RAW pixel rendering for 100% focus inspection.
+/// Provides fast embedded RAW preview thumbnails, an LRU cache of decoded RAW bitmaps for loupe viewing,
+/// and a small LRU cache of decoded luminance buffers so dragging the AF target or adjusting Halo re-scores instantaneously.
 /// </summary>
 public sealed class PreviewService : IDisposable
 {
     private readonly ConcurrentDictionary<string, Bitmap?> _thumbnails = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly object _loupeLock = new();
     private readonly Dictionary<string, LinkedListNode<(string Key, Bitmap Bitmap)>> _loupeCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<(string Key, Bitmap Bitmap)> _loupeOrder = new();
     private const int MaxLoupeEntries = 16;
+
+    private readonly object _decodedLock = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, DecodedImage Image)>> _decodedCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<(string Key, DecodedImage Image)> _decodedOrder = new();
+    private const int MaxDecodedEntries = 6;
 
     private readonly RawImageLoader _rawLoader = new();
 
@@ -34,11 +40,11 @@ public sealed class PreviewService : IDisposable
         return loaded;
     }
 
-    public Bitmap? GetOrLoadDecodedRaw(PhotoAsset asset, DecodeMode mode)
+    public DecodedImage? GetOrLoadDecodedImage(PhotoAsset asset, DecodeMode mode, bool includeRgb = false)
     {
-        string key = $"raw:{mode}:{asset.RawPath}";
-        var cached = TryGetLoupe(key);
-        if (cached is not null)
+        string key = $"dec:{mode}:{asset.RawPath}";
+        var cached = TryGetDecoded(key);
+        if (cached is not null && (!includeRgb || cached.Rgb8 is not null))
         {
             return cached;
         }
@@ -48,22 +54,35 @@ public sealed class PreviewService : IDisposable
             var decoded = _rawLoader.Load(asset, new DecodeOptions
             {
                 Mode = mode,
-                IncludeRgbBuffer = true
+                IncludeRgbBuffer = includeRgb
             });
-
-            if (decoded.Rgb8 is null)
-            {
-                return null;
-            }
-
-            var bmp = CreateBitmapFromRgb8(decoded.Width, decoded.Height, decoded.Rgb8);
-            PutLoupe(key, bmp);
-            return bmp;
+            PutDecoded(key, decoded);
+            return decoded;
         }
         catch
         {
             return null;
         }
+    }
+
+    public Bitmap? GetOrLoadDecodedRaw(PhotoAsset asset, DecodeMode mode)
+    {
+        string key = $"raw:{mode}:{asset.RawPath}";
+        var cached = TryGetLoupe(key);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var decoded = GetOrLoadDecodedImage(asset, mode, includeRgb: true);
+        if (decoded?.Rgb8 is null)
+        {
+            return null;
+        }
+
+        var bmp = CreateBitmapFromRgb8(decoded.Width, decoded.Height, decoded.Rgb8);
+        PutLoupe(key, bmp);
+        return bmp;
     }
 
     public void Clear()
@@ -82,6 +101,48 @@ public sealed class PreviewService : IDisposable
             }
             _loupeOrder.Clear();
             _loupeCache.Clear();
+        }
+
+        lock (_decodedLock)
+        {
+            _decodedOrder.Clear();
+            _decodedCache.Clear();
+        }
+    }
+
+    private DecodedImage? TryGetDecoded(string key)
+    {
+        lock (_decodedLock)
+        {
+            if (_decodedCache.TryGetValue(key, out var node))
+            {
+                _decodedOrder.Remove(node);
+                _decodedOrder.AddFirst(node);
+                return node.Value.Image;
+            }
+            return null;
+        }
+    }
+
+    private void PutDecoded(string key, DecodedImage image)
+    {
+        lock (_decodedLock)
+        {
+            if (_decodedCache.TryGetValue(key, out var existing))
+            {
+                _decodedOrder.Remove(existing);
+                _decodedCache.Remove(key);
+            }
+
+            var node = _decodedOrder.AddFirst((key, image));
+            _decodedCache[key] = node;
+
+            while (_decodedOrder.Count > MaxDecodedEntries)
+            {
+                var last = _decodedOrder.Last!;
+                _decodedOrder.RemoveLast();
+                _decodedCache.Remove(last.Value.Key);
+            }
         }
     }
 

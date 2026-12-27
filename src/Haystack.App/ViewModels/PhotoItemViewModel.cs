@@ -38,6 +38,7 @@ public sealed class PhotoItemViewModel : ViewModelBase
                 RaisePropertyChanged(nameof(BorderColor));
                 RaisePropertyChanged(nameof(SelectionReason));
                 RaisePropertyChanged(nameof(SharpnessTileMap));
+                RaisePropertyChanged(nameof(FocusRegions));
                 RaisePropertyChanged(nameof(CriteriaMetrics));
                 RaisePropertyChanged(nameof(MetadataSummary));
             }
@@ -106,6 +107,8 @@ public sealed class PhotoItemViewModel : ViewModelBase
         }
     }
 
+    public IReadOnlyList<FocusRegion> FocusRegions => Evaluation.Metadata?.FocusRegions ?? [];
+
     public IReadOnlyList<CriterionMetricLine> CriteriaMetrics
     {
         get
@@ -157,6 +160,7 @@ public sealed class PhotoItemViewModel : ViewModelBase
                 list.Add(new("Captured", m.CapturedAt.Value.ToString("yyyy-MM-dd HH:mm:ss.fff")));
             list.Add(new("Time Source", m.TimestampSource));
             list.Add(new("Decode", m.DecodeSource));
+            list.Add(new("AF Regions", m.FocusRegions.Count > 0 ? $"{m.FocusRegions.Count} ({m.FocusRegions[0].Source})" : "None"));
             list.Add(new("dHash Dist", HashDistanceText));
             return list;
         }

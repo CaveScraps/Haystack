@@ -2,8 +2,38 @@ using Haystack.Core.Models;
 
 namespace Haystack.Core.Criteria;
 
+public enum SharpnessScoringMode
+{
+    /// <summary>
+    /// Score sharpness directly inside the camera's AF focus region(s) when available,
+    /// falling back automatically to TopTiles when no AF metadata is present.
+    /// </summary>
+    AutoFocusRegion,
+
+    /// <summary>
+    /// Always score by averaging the sharpest top-N% tiles across the entire frame.
+    /// </summary>
+    TopTiles
+}
+
 public sealed record SharpnessOptions
 {
+    /// <summary>Controls whether camera AF focus regions are used when available.</summary>
+    public SharpnessScoringMode ScoringMode { get; init; } = SharpnessScoringMode.AutoFocusRegion;
+
+    /// <summary>
+    /// Optional flat full-weight margin added around each side of a camera AF box
+    /// before the smooth halo falloff begins (default 0.0 so solid box = 100% weight).
+    /// </summary>
+    public double FocusRegionPadding { get; init; } = 0.0;
+
+    /// <summary>
+    /// Smooth distance-weighted halo extending beyond the AF box edge (as a multiple of box width/height).
+    /// Pixels inside the box have weight 1.0, tapering smoothly via raised-cosine to 0.0 at the outer halo edge.
+    /// Set to 0.0 to score strictly inside the AF box with no surrounding context.
+    /// </summary>
+    public double FocusRegionHalo { get; init; } = 0.75;
+
     /// <summary>Number of horizontal tiles for regional focus scoring.</summary>
     public int GridColumns { get; init; } = 12;
 
@@ -60,6 +90,8 @@ public sealed record SharpnessTileMap
     public required bool[] IsTopTile { get; init; }
     public required double MaxScore { get; init; }
     public required double PeakScore { get; init; }
+    public double FocusHalo { get; init; }
+    public bool UsedFocusRegion { get; init; }
 }
 
 /// <summary>
@@ -231,34 +263,100 @@ public sealed class SharpnessCriterion : IImageCriterion
         double peakCombined = indices.Average(i => tileScores[i]);
         double maxTile = tileScores[indices[0]];
 
-        double reference = Math.Max(1e-6, Options.NormalizationReference);
-        double normalized = peakCombined / (peakCombined + reference);
-        bool passed = !Options.MinRawScore.HasValue || peakCombined >= Options.MinRawScore.Value;
+        // When AutoFocusRegion is enabled and camera AF metadata exists, score directly at pixel resolution
+        // inside the padded AF focus region(s) so background textures cannot hijack the score.
+        IReadOnlyList<FocusRegion> activeAfRegions = [];
+        bool usedFocusRegion = false;
+        double finalScore = peakCombined;
+        double finalLap = peakLap;
+        double finalTen = peakTen;
 
-        double subjectToFrameRatio = frameCombined > 1e-6 ? peakCombined / frameCombined : 1.0;
+        if (Options.ScoringMode == SharpnessScoringMode.AutoFocusRegion && context.Metadata.FocusRegions.Count > 0)
+        {
+            var allAf = context.Metadata.FocusRegions;
+            activeAfRegions = allAf.Where(r => r.IsInFocus).ToList();
+            if (activeAfRegions.Count == 0)
+            {
+                activeAfRegions = allAf.Where(r => r.IsSelected).ToList();
+            }
+            if (activeAfRegions.Count == 0)
+            {
+                activeAfRegions = allAf;
+            }
+
+            double pad = Math.Max(0.0, Options.FocusRegionPadding);
+            double halo = Math.Max(0.0, Options.FocusRegionHalo);
+            if (TryComputeWeightedRegionSharpness(lum, width, height, activeAfRegions, pad, halo, lapWeight, tenWeight, out double afLap, out double afTen, out double afCombined))
+            {
+                usedFocusRegion = true;
+                finalLap = afLap;
+                finalTen = afTen;
+                finalScore = afCombined;
+            }
+        }
+
+        double reference = Math.Max(1e-6, Options.NormalizationReference);
+        double normalized = finalScore / (finalScore + reference);
+        bool passed = !Options.MinRawScore.HasValue || finalScore >= Options.MinRawScore.Value;
+
+        double subjectToFrameRatio = frameCombined > 1e-6 ? finalScore / frameCombined : 1.0;
 
         var metrics = new Dictionary<string, double>
         {
-            ["peak_laplacian"] = peakLap,
-            ["peak_tenengrad"] = peakTen,
+            ["peak_laplacian"] = finalLap,
+            ["peak_tenengrad"] = finalTen,
             ["frame_laplacian"] = frameLapVar,
             ["frame_tenengrad"] = frameTenMean,
             ["max_tile_score"] = maxTile,
             ["subject_to_frame_ratio"] = subjectToFrameRatio,
-            ["top_tile_count"] = topK
+            ["top_tile_count"] = topK,
+            ["focus_region_used"] = usedFocusRegion ? 1.0 : 0.0,
+            ["focus_region_count"] = activeAfRegions.Count,
+            ["focus_region_halo"] = usedFocusRegion ? Math.Max(0.0, Options.FocusRegionHalo) : 0.0
         };
 
+        string modeLabel = usedFocusRegion
+            ? (Options.FocusRegionHalo > 0 ? "AF Box+Halo" : "AF Box")
+            : "Top 10%";
         var summary = passed
-            ? $"Peak={peakCombined:F1} (Lap={peakLap:F1}, Ten={peakTen:F1}, Frame={frameCombined:F1})"
-            : $"Below threshold ({peakCombined:F1} < {Options.MinRawScore:F1})";
+            ? $"{modeLabel}={finalScore:F1} (Lap={finalLap:F1}, Ten={finalTen:F1}, Frame={frameCombined:F1})"
+            : $"Below threshold ({finalScore:F1} < {Options.MinRawScore:F1})";
 
         SharpnessTileMap? tileMap = null;
         if (Options.IncludeTileMap)
         {
             var isTop = new bool[tileCount];
-            foreach (var idx in indices)
+            if (usedFocusRegion)
             {
-                isTop[idx] = true;
+                double outerExpand = Math.Max(0.0, Options.FocusRegionPadding) + Math.Max(0.0, Options.FocusRegionHalo);
+                var outerRegions = activeAfRegions.Select(r => r.WithPadding(outerExpand)).ToList();
+                int marked = 0;
+                for (int ty = 0; ty < rows; ty++)
+                {
+                    double tTop = ty / (double)rows;
+                    double tBot = (ty + 1) / (double)rows;
+                    for (int tx = 0; tx < cols; tx++)
+                    {
+                        double tLeft = tx / (double)cols;
+                        double tRight = (tx + 1) / (double)cols;
+                        if (outerRegions.Any(r => r.Right > tLeft && r.Left < tRight && r.Bottom > tTop && r.Top < tBot))
+                        {
+                            isTop[(ty * cols) + tx] = true;
+                            marked++;
+                        }
+                    }
+                }
+                if (marked == 0)
+                {
+                    foreach (var idx in indices) isTop[idx] = true;
+                }
+            }
+            else
+            {
+                foreach (var idx in indices)
+                {
+                    isTop[idx] = true;
+                }
             }
 
             tileMap = new SharpnessTileMap
@@ -268,7 +366,9 @@ public sealed class SharpnessCriterion : IImageCriterion
                 TileScores = tileScores,
                 IsTopTile = isTop,
                 MaxScore = maxTile,
-                PeakScore = peakCombined
+                PeakScore = finalScore,
+                FocusHalo = Math.Max(0.0, Options.FocusRegionHalo),
+                UsedFocusRegion = usedFocusRegion
             };
         }
 
@@ -276,13 +376,148 @@ public sealed class SharpnessCriterion : IImageCriterion
         {
             CriterionId = Id,
             DisplayName = DisplayName,
-            RawScore = peakCombined,
+            RawScore = finalScore,
             NormalizedScore = Math.Clamp(normalized, 0.0, 1.0),
             Passed = passed,
             Metrics = metrics,
             Summary = summary,
             Details = tileMap
         };
+    }
+
+    private static bool TryComputeWeightedRegionSharpness(
+        float[] lum,
+        int width,
+        int height,
+        IReadOnlyList<FocusRegion> regions,
+        double paddingFraction,
+        double haloFraction,
+        double lapWeight,
+        double tenWeight,
+        out double lapVar,
+        out double tenMean,
+        out double combined)
+    {
+        double wSum = 0;
+        double wLapSum = 0;
+        double wLapSqSum = 0;
+        double wTenSum = 0;
+
+        // Build core + outer bounds once per region with inverse squared halo extents.
+        var expanded = new List<(FocusRegion Core, FocusRegion Outer, double InvHaloWSq, double InvHaloHSq)>(regions.Count);
+        int unionX0 = width - 1;
+        int unionX1 = 1;
+        int unionY0 = height - 1;
+        int unionY1 = 1;
+
+        foreach (var r in regions)
+        {
+            var core = paddingFraction > 0 ? r.WithPadding(paddingFraction) : r;
+            var outer = haloFraction > 0 ? core.WithPadding(haloFraction) : core;
+            double haloW = core.Width * haloFraction;
+            double haloH = core.Height * haloFraction;
+            double invHaloWSq = haloW > 1e-6 ? 1.0 / (haloW * haloW) : 0.0;
+            double invHaloHSq = haloH > 1e-6 ? 1.0 / (haloH * haloH) : 0.0;
+            expanded.Add((core, outer, invHaloWSq, invHaloHSq));
+
+            unionX0 = Math.Min(unionX0, Math.Clamp((int)Math.Floor(outer.Left * width), 1, width - 2));
+            unionX1 = Math.Max(unionX1, Math.Clamp((int)Math.Ceiling(outer.Right * width), 2, width - 1));
+            unionY0 = Math.Min(unionY0, Math.Clamp((int)Math.Floor(outer.Top * height), 1, height - 2));
+            unionY1 = Math.Max(unionY1, Math.Clamp((int)Math.Ceiling(outer.Bottom * height), 2, height - 1));
+        }
+
+        if (unionX1 <= unionX0 || unionY1 <= unionY0)
+        {
+            lapVar = 0;
+            tenMean = 0;
+            combined = 0;
+            return false;
+        }
+
+        double invW = 1.0 / width;
+        double invH = 1.0 / height;
+
+        for (int y = unionY0; y < unionY1; y++)
+        {
+            double ny = (y + 0.5) * invH;
+            int row = y * width;
+            int rowUp = row - width;
+            int rowDown = row + width;
+
+            for (int x = unionX0; x < unionX1; x++)
+            {
+                double nx = (x + 0.5) * invW;
+                double weight = 0.0;
+
+                for (int i = 0; i < expanded.Count; i++)
+                {
+                    var (core, outer, invHaloWSq, invHaloHSq) = expanded[i];
+                    if (nx >= core.Left && nx <= core.Right && ny >= core.Top && ny <= core.Bottom)
+                    {
+                        weight = 1.0;
+                        break;
+                    }
+
+                    if (haloFraction <= 0 || nx < outer.Left || nx > outer.Right || ny < outer.Top || ny > outer.Bottom)
+                    {
+                        continue;
+                    }
+
+                    double dx = nx < core.Left ? (core.Left - nx) : (nx > core.Right ? (nx - core.Right) : 0.0);
+                    double dy = ny < core.Top ? (core.Top - ny) : (ny > core.Bottom ? (ny - core.Bottom) : 0.0);
+                    double distSq = (dx * dx * invHaloWSq) + (dy * dy * invHaloHSq);
+
+                    if (distSq < 1.0)
+                    {
+                        // Smooth biweight falloff (1 - d²)²: 1.0 at AF box edge, 0.0 with zero slope at halo boundary.
+                        double t = 1.0 - distSq;
+                        double w = t * t;
+                        if (w > weight) weight = w;
+                    }
+                }
+
+                if (weight <= 1e-4)
+                {
+                    continue;
+                }
+
+                float c = lum[row + x];
+                float l = lum[row + x - 1];
+                float rr = lum[row + x + 1];
+                float u = lum[rowUp + x];
+                float d = lum[rowDown + x];
+
+                double lap = (u + d + l + rr) - (4.0 * c);
+
+                float ul = lum[rowUp + x - 1];
+                float ur = lum[rowUp + x + 1];
+                float dl = lum[rowDown + x - 1];
+                float dr = lum[rowDown + x + 1];
+
+                double gx = (ur + (2.0 * rr) + dr) - (ul + (2.0 * l) + dl);
+                double gy = (dl + (2.0 * d) + dr) - (ul + (2.0 * u) + ur);
+                double ten = ((gx * gx) + (gy * gy)) * 0.0625;
+
+                wSum += weight;
+                wLapSum += weight * lap;
+                wLapSqSum += weight * lap * lap;
+                wTenSum += weight * ten;
+            }
+        }
+
+        if (wSum <= 1e-6)
+        {
+            lapVar = 0;
+            tenMean = 0;
+            combined = 0;
+            return false;
+        }
+
+        double meanLap = wLapSum / wSum;
+        lapVar = Math.Max(0.0, (wLapSqSum / wSum) - (meanLap * meanLap)) * MetricScale;
+        tenMean = (wTenSum / wSum) * MetricScale;
+        combined = (lapVar * lapWeight) + (tenMean * tenWeight);
+        return true;
     }
 
     private static float[] ApplyBinomial3x3(float[] src, int width, int height)

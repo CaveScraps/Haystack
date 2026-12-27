@@ -10,6 +10,11 @@ namespace Haystack.Core.IO;
 /// </summary>
 public static class ExifReader
 {
+    private static readonly IReadOnlyList<IFocusRegionProvider> FocusProviders =
+    [
+        new CanonFocusRegionProvider()
+    ];
+
     private static readonly string[] ExifDateFormats =
     [
         "yyyy:MM:dd HH:mm:ss",
@@ -97,6 +102,30 @@ public static class ExifReader
                 tsSource = hasSubSec ? "EXIF+SubSec" : "EXIF";
             }
 
+            int orientation = 1;
+            if (ifd0 is not null && ifd0.ContainsTag(ExifDirectoryBase.TagOrientation))
+            {
+                try
+                {
+                    orientation = ifd0.GetInt32(ExifDirectoryBase.TagOrientation);
+                }
+                catch
+                {
+                    orientation = 1;
+                }
+            }
+
+            IReadOnlyList<FocusRegion> focusRegions = [];
+            foreach (var provider in FocusProviders)
+            {
+                var found = provider.ReadRegions(directories, orientation);
+                if (found.Count > 0)
+                {
+                    focusRegions = found;
+                    break;
+                }
+            }
+
             return new PhotoMetadata
             {
                 CapturedAt = capturedAt,
@@ -108,7 +137,9 @@ public static class ExifReader
                 Iso = ReadDouble(subIfd, ExifDirectoryBase.TagIsoEquivalent),
                 ShutterSpeedSeconds = ReadDouble(subIfd, ExifDirectoryBase.TagExposureTime),
                 ApertureFNumber = ReadDouble(subIfd, ExifDirectoryBase.TagFNumber),
-                FocalLengthMm = ReadDouble(subIfd, ExifDirectoryBase.TagFocalLength)
+                FocalLengthMm = ReadDouble(subIfd, ExifDirectoryBase.TagFocalLength),
+                Orientation = orientation,
+                FocusRegions = focusRegions
             };
         }
         catch
@@ -135,6 +166,8 @@ public static class ExifReader
             FocalLengthMm = exif?.FocalLengthMm ?? fallback?.FocalLengthMm,
             Width = fallback?.Width ?? exif?.Width ?? 0,
             Height = fallback?.Height ?? exif?.Height ?? 0,
+            Orientation = exif?.Orientation ?? fallback?.Orientation ?? 1,
+            FocusRegions = exif is { FocusRegions.Count: > 0 } ? exif.FocusRegions : (fallback?.FocusRegions ?? []),
             DecodeSource = fallback?.DecodeSource ?? "Unknown"
         };
     }

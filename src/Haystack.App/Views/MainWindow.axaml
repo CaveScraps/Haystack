@@ -47,6 +47,18 @@
           </StackPanel>
 
           <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
+            <TextBlock Text="Score:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12" />
+            <ComboBox ItemsSource="{Binding ScoringModes}" SelectedItem="{Binding SelectedScoringMode}" Width="145" FontSize="12"
+                      ToolTip.Tip="AutoFocusRegion uses the camera AF focus box when available (falls back to Top 10% tiles)" />
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
+            <TextBlock Text="Halo:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12" />
+            <NumericUpDown Value="{Binding FocusRegionHalo}" Minimum="0" Maximum="2.5" Increment="0.25" FormatString="0.00" Width="100" FontSize="12"
+                           ToolTip.Tip="Smooth falloff ring around the AF box (× box size; 0 = exact box only)" />
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
             <TextBlock Text="Burst:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12" />
             <ComboBox ItemsSource="{Binding BurstModes}" SelectedItem="{Binding SelectedBurstMode}" Width="95" FontSize="12" />
           </StackPanel>
@@ -120,7 +132,15 @@
             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
               <ToggleButton Content="Compare (C)" IsChecked="{Binding IsCompareMode}" FontSize="12" />
               <ToggleButton Content="Heatmap (H)" IsChecked="{Binding ShowHeatmap}" FontSize="12"
-                            ToolTip.Tip="Green = Top 10% tiles (counted in score); Amber = other sharp (≥50%); Blue = other soft (20–49%); Unshaded = &lt;20%" />
+                            ToolTip.Tip="Green = Scored region (AF box or Top 10% tiles); Amber = other sharp (≥50%); Blue = other soft (20–49%); Unshaded = &lt;20%" />
+              <ToggleButton Content="AF Box (F)" IsChecked="{Binding ShowFocusBox}" FontSize="12"
+                            ToolTip.Tip="Show draggable AF target box (solid cyan = 100% weight, dashed = halo fade to 0%). Drag inside box to move and recalculate." />
+              <Button Content="Apply to Burst" Click="OnApplyTargetToBurstClick" FontSize="12" IsVisible="{Binding HasManualTarget}" IsEnabled="{Binding CanApplyTargetToBurst}"
+                      ToolTip.Tip="Re-score every frame in this burst using the current target box" />
+              <Button Content="Reset AF" Click="OnResetTargetClick" FontSize="12" IsVisible="{Binding HasManualTarget}"
+                      ToolTip.Tip="Restore the camera's original EXIF AF box and re-score" />
+              <Button Content="Place Target" Click="OnPlaceTargetClick" FontSize="12" IsVisible="{Binding CanPlaceTarget}"
+                      ToolTip.Tip="Drop a draggable target box at the center (for photos without camera AF metadata)" />
               <Button Content="Fit / 100% (Z)" Click="OnToggleZoomClick" FontSize="12" />
               <Button Content="Keep (P)" Click="OnMarkKeepClick" FontSize="12" Background="#166534" Foreground="White" />
               <Button Content="Skip (X)" Click="OnMarkSkipClick" FontSize="12" Background="#334155" Foreground="White" />
@@ -135,7 +155,10 @@
           <controls:LoupeImageView x:Name="PrimaryLoupe"
                                    Source="{Binding LoupeBitmap}"
                                    TileMap="{Binding SelectedPhoto.SharpnessTileMap}"
-                                   ShowHeatmap="{Binding ShowHeatmap}" />
+                                   ShowHeatmap="{Binding ShowHeatmap}"
+                                   FocusRegions="{Binding SelectedPhoto.FocusRegions}"
+                                   ShowFocusBox="{Binding ShowFocusBox}"
+                                   FocusHalo="{Binding FocusRegionHalo}" />
           <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12" Padding="10,6"
                   CornerRadius="6" Background="#CC0F172A"
                   IsVisible="{Binding SelectedPhoto, Converter={x:Static ObjectConverters.IsNotNull}}">
@@ -155,7 +178,7 @@
               <StackPanel Orientation="Horizontal" Spacing="12">
                 <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                   <Border Width="12" Height="12" CornerRadius="2" Background="#9922C55E" BorderBrush="#DC4ADE80" BorderThickness="1.5" />
-                  <TextBlock Text="Top 10% (scored)" FontSize="11" Foreground="#E2E8F0" />
+                  <TextBlock Text="Scored region" FontSize="11" Foreground="#E2E8F0" />
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                   <Border Width="12" Height="12" CornerRadius="2" Background="#66EAB308" />
@@ -180,7 +203,10 @@
             <controls:LoupeImageView x:Name="CompareLeftLoupe"
                                      Source="{Binding LoupeBitmap}"
                                      TileMap="{Binding SelectedPhoto.SharpnessTileMap}"
-                                     ShowHeatmap="{Binding ShowHeatmap}" />
+                                     ShowHeatmap="{Binding ShowHeatmap}"
+                                     FocusRegions="{Binding SelectedPhoto.FocusRegions}"
+                                     ShowFocusBox="{Binding ShowFocusBox}"
+                                     FocusHalo="{Binding FocusRegionHalo}" />
             <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" Padding="8,5"
                     CornerRadius="5" Background="#CC0F172A"
                     IsVisible="{Binding SelectedPhoto, Converter={x:Static ObjectConverters.IsNotNull}}">
@@ -198,7 +224,10 @@
             <controls:LoupeImageView x:Name="CompareRightLoupe"
                                      Source="{Binding CompareBitmap}"
                                      TileMap="{Binding ComparePhoto.SharpnessTileMap}"
-                                     ShowHeatmap="{Binding ShowHeatmap}" />
+                                     ShowHeatmap="{Binding ShowHeatmap}"
+                                     FocusRegions="{Binding ComparePhoto.FocusRegions}"
+                                     ShowFocusBox="{Binding ShowFocusBox}"
+                                     FocusHalo="{Binding FocusRegionHalo}" />
             <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" Padding="8,5"
                     CornerRadius="5" Background="#CC0F172A"
                     IsVisible="{Binding ComparePhoto, Converter={x:Static ObjectConverters.IsNotNull}}">
@@ -220,7 +249,7 @@
               <TextBlock Text="HEATMAP:" FontSize="10" FontWeight="Bold" Foreground="#94A3B8" VerticalAlignment="Center" />
               <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                 <Border Width="12" Height="12" CornerRadius="2" Background="#9922C55E" BorderBrush="#DC4ADE80" BorderThickness="1.5" />
-                <TextBlock Text="Top 10% (scored)" FontSize="11" Foreground="#E2E8F0" />
+                <TextBlock Text="Scored region" FontSize="11" Foreground="#E2E8F0" />
               </StackPanel>
               <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                 <Border Width="12" Height="12" CornerRadius="2" Background="#66EAB308" />
@@ -348,7 +377,8 @@
                 <TextBlock Text="↑ / ↓   Previous / Next burst" FontSize="10" Foreground="#94A3B8" />
                 <TextBlock Text="P / Space   Mark Keep" FontSize="10" Foreground="#94A3B8" />
                 <TextBlock Text="X   Mark Skip" FontSize="10" Foreground="#94A3B8" />
-                <TextBlock Text="H   Toggle Heatmap · C   Compare" FontSize="10" Foreground="#94A3B8" />
+                <TextBlock Text="H   Heatmap · F   AF Box · C   Compare" FontSize="10" Foreground="#94A3B8" />
+                <TextBlock Text="Drag AF Box   Move target &amp; recalculate" FontSize="10" Foreground="#94A3B8" />
                 <TextBlock Text="Z / Double-click   Fit / 100%" FontSize="10" Foreground="#94A3B8" />
               </StackPanel>
             </Border>

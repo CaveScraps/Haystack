@@ -17,5 +17,7 @@ public sealed record PhotoMetadata
     public double? FocalLengthMm { get; init; }
     public int Width { get; init; }
     public int Height { get; init; }
+    public int Orientation { get; init; } = 1;
+    public IReadOnlyList<FocusRegion> FocusRegions { get; init; } = [];
     public string DecodeSource { get; init; } = "Unknown";
 }

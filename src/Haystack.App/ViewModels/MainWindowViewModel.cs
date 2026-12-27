@@ -14,6 +14,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     private readonly PreviewService _previewService = new();
     private readonly Dictionary<string, PhotoItemViewModel> _photoById = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, bool> _manualOverrides = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, IReadOnlyList<FocusRegion>> _cameraFocusRegions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, IReadOnlyList<FocusRegion>> _manualFocusRegions = new(StringComparer.OrdinalIgnoreCase);
 
     private SessionReport? _baseReport;
     private CancellationTokenSource? _cts;
@@ -36,7 +38,10 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
     private bool _showKeepersOnly;
     private bool _showHeatmap;
+    private bool _showFocusBox = true;
+    private double _focusRegionHalo = 0.75;
     private bool _isCompareMode;
+    private SharpnessScoringMode _selectedScoringMode = SharpnessScoringMode.AutoFocusRegion;
 
     private BurstItemViewModel? _selectedBurst;
     private PhotoItemViewModel? _selectedPhoto;
@@ -49,6 +54,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
     {
         DecodeModes = [DecodeMode.RawHalfSize, DecodeMode.RawFullSize];
         BurstModes = [BurstGroupingMode.Hybrid, BurstGroupingMode.Visual, BurstGroupingMode.Time, BurstGroupingMode.Off];
+        ScoringModes = [SharpnessScoringMode.AutoFocusRegion, SharpnessScoringMode.TopTiles];
 
         // Auto-populate modular criteria panel from CriterionRegistry.
         var registry = CriterionRegistry.CreateDefault();
@@ -68,6 +74,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
     public IReadOnlyList<DecodeMode> DecodeModes { get; }
     public IReadOnlyList<BurstGroupingMode> BurstModes { get; }
+    public IReadOnlyList<SharpnessScoringMode> ScoringModes { get; }
 
     public ObservableCollection<BurstItemViewModel> Bursts { get; } = [];
     public ObservableCollection<PhotoItemViewModel> VisiblePhotos { get; } = [];
@@ -215,6 +222,38 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         set => SetProperty(ref _showHeatmap, value);
     }
 
+    public bool ShowFocusBox
+    {
+        get => _showFocusBox;
+        set => SetProperty(ref _showFocusBox, value);
+    }
+
+    public double FocusRegionHalo
+    {
+        get => _focusRegionHalo;
+        set
+        {
+            double clamped = Math.Clamp(value, 0.0, 2.5);
+            if (SetProperty(ref _focusRegionHalo, clamped))
+            {
+                if (SelectedPhoto is not null && _baseReport is not null && SelectedScoringMode == SharpnessScoringMode.AutoFocusRegion)
+                {
+                    _ = RescoreCurrentPhotoAsync(SelectedPhoto, overrideRegions: null);
+                }
+            }
+        }
+    }
+
+    public SharpnessScoringMode SelectedScoringMode
+    {
+        get => _selectedScoringMode;
+        set => SetProperty(ref _selectedScoringMode, value);
+    }
+
+    public bool HasManualTarget => SelectedPhoto is not null && _manualFocusRegions.ContainsKey(SelectedPhoto.AssetId);
+    public bool CanApplyTargetToBurst => SelectedPhoto is not null && !IsBusy && SelectedPhoto.BurstId > 0 && SelectedPhoto.FocusRegions.Count > 0;
+    public bool CanPlaceTarget => SelectedPhoto is not null && !IsBusy && SelectedPhoto.FocusRegions.Count == 0;
+
     public bool IsCompareMode
     {
         get => _isCompareMode;
@@ -253,6 +292,9 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         {
             if (SetProperty(ref _selectedPhoto, value))
             {
+                RaisePropertyChanged(nameof(HasManualTarget));
+                RaisePropertyChanged(nameof(CanApplyTargetToBurst));
+                RaisePropertyChanged(nameof(CanPlaceTarget));
                 _ = LoadLoupeImageAsync(value, isCompare: false);
                 UpdateCompareTarget();
             }
@@ -310,6 +352,8 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
 
         IsBusy = true;
         _manualOverrides.Clear();
+        _cameraFocusRegions.Clear();
+        _manualFocusRegions.Clear();
         _previewService.Clear();
         _photoById.Clear();
         Bursts.Clear();
@@ -335,15 +379,7 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             ProgressMaximum = assets.Count;
             StatusText = $"Analyzing 0 / {assets.Count} RAW file(s)…";
 
-            var pipeline = new CriterionPipeline
-            {
-                PrimaryCriterionId = SharpnessCriterion.CriterionIdentifier
-            };
-            pipeline.Add(new SharpnessCriterion(new SharpnessOptions
-            {
-                IncludeTileMap = true,
-                MinRawScore = ParseOptionalDouble(MinSharpnessText)
-            }));
+            var pipeline = BuildActivePipeline();
 
             var options = new SessionOptions
             {
@@ -365,8 +401,19 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
             }, token);
 
             _baseReport = report;
+            _cameraFocusRegions.Clear();
+            foreach (var eval in report.Evaluations)
+            {
+                if (eval.Metadata?.FocusRegions is { Count: > 0 } regions)
+                {
+                    _cameraFocusRegions[eval.Asset.Id] = regions;
+                }
+            }
             RaisePropertyChanged(nameof(HasReport));
             PopulateFromReport(report, preserveSelection: false);
+            RaisePropertyChanged(nameof(HasManualTarget));
+            RaisePropertyChanged(nameof(CanApplyTargetToBurst));
+            RaisePropertyChanged(nameof(CanPlaceTarget));
             StatusText = $"Done in {report.Duration.TotalSeconds:F2}s — {report.SelectedCount} selected / {report.TotalAssets} RAW file(s) across {report.Bursts.Count} burst(s)" +
                          (report.ErrorCount > 0 ? $" ({report.ErrorCount} error(s))" : "");
 
@@ -411,6 +458,214 @@ public sealed class MainWindowViewModel : ViewModelBase, IDisposable
         }
         _manualOverrides.Clear();
         ReApplyGroupingAndSelection();
+    }
+
+    public async Task MoveFocusRegionAsync(PhotoItemViewModel? photo, FocusRegion movedRegion)
+    {
+        if (photo is null || _baseReport is null || photo.HasError)
+        {
+            return;
+        }
+
+        var overrideList = new List<FocusRegion> { movedRegion };
+        _manualFocusRegions[photo.AssetId] = overrideList;
+        RaisePropertyChanged(nameof(HasManualTarget));
+
+        await RescoreCurrentPhotoAsync(photo, overrideList);
+    }
+
+    public async Task PlaceManualTargetAsync()
+    {
+        if (SelectedPhoto is null || _baseReport is null || SelectedPhoto.HasError)
+        {
+            return;
+        }
+
+        var centered = new FocusRegion
+        {
+            CenterX = 0.5,
+            CenterY = 0.5,
+            Width = 0.10,
+            Height = 0.14,
+            IsInFocus = true,
+            IsSelected = true,
+            Source = "Manual target"
+        };
+
+        ShowFocusBox = true;
+        await MoveFocusRegionAsync(SelectedPhoto, centered);
+    }
+
+    public async Task ResetFocusTargetAsync()
+    {
+        if (SelectedPhoto is null || _baseReport is null || SelectedPhoto.HasError)
+        {
+            return;
+        }
+
+        _manualFocusRegions.Remove(SelectedPhoto.AssetId);
+        RaisePropertyChanged(nameof(HasManualTarget));
+
+        var original = _cameraFocusRegions.TryGetValue(SelectedPhoto.AssetId, out var orig) ? orig : [];
+        await RescoreCurrentPhotoAsync(SelectedPhoto, original);
+    }
+
+    public async Task ApplyTargetToBurstAsync()
+    {
+        if (SelectedPhoto is null || _baseReport is null || IsBusy || SelectedPhoto.FocusRegions.Count == 0)
+        {
+            return;
+        }
+
+        var burst = _baseReport.Bursts.FirstOrDefault(b => b.BurstId == SelectedPhoto.BurstId);
+        if (burst is null || burst.Evaluations.Count == 0)
+        {
+            return;
+        }
+
+        var targetRegions = SelectedPhoto.FocusRegions
+            .Select(r => r with { Source = "Manual target", IsInFocus = true, IsSelected = true })
+            .ToList();
+
+        IsBusy = true;
+        ProgressMaximum = burst.Evaluations.Count;
+        ProgressValue = 0;
+        StatusText = $"Re-scoring burst #{burst.BurstId} ({burst.Evaluations.Count} frames) at target box…";
+
+        try
+        {
+            var mode = SelectedDecodeMode;
+            var pipeline = BuildActivePipeline();
+            var analyzer = new SessionAnalyzer(pipeline);
+            var replacements = new Dictionary<string, ImageEvaluation>(StringComparer.OrdinalIgnoreCase);
+            var repLock = new object();
+            int done = 0;
+
+            await Task.Run(() =>
+            {
+                Parallel.ForEach(burst.Evaluations,
+                    new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount - 1, 1, 6) },
+                    eval =>
+                    {
+                        if (eval.Error is null)
+                        {
+                            var decoded = _previewService.GetOrLoadDecodedImage(eval.Asset, mode);
+                            if (decoded is not null)
+                            {
+                                var updated = analyzer.EvaluateDecoded(eval, decoded, targetRegions);
+                                lock (repLock)
+                                {
+                                    replacements[eval.Asset.Id] = updated;
+                                }
+                            }
+                        }
+
+                        int count = Interlocked.Increment(ref done);
+                        Dispatcher.UIThread.Post(() => ProgressValue = count);
+                    });
+            });
+
+            foreach (var id in replacements.Keys)
+            {
+                _manualFocusRegions[id] = targetRegions;
+            }
+
+            ApplyReplacementsAndRefresh(replacements);
+            StatusText = $"Re-scored {replacements.Count} frame(s) in burst #{burst.BurstId} at target box.";
+        }
+        finally
+        {
+            IsBusy = false;
+            RaisePropertyChanged(nameof(HasManualTarget));
+            RaisePropertyChanged(nameof(CanApplyTargetToBurst));
+            RaisePropertyChanged(nameof(CanPlaceTarget));
+        }
+    }
+
+    private async Task RescoreCurrentPhotoAsync(PhotoItemViewModel photo, IReadOnlyList<FocusRegion>? overrideRegions)
+    {
+        if (_baseReport is null || photo.HasError)
+        {
+            return;
+        }
+
+        var existingEval = _baseReport.Evaluations.FirstOrDefault(e =>
+            string.Equals(e.Asset.Id, photo.AssetId, StringComparison.OrdinalIgnoreCase));
+        if (existingEval is null)
+        {
+            return;
+        }
+
+        var regionsToUse = overrideRegions ?? (existingEval.Metadata?.FocusRegions ?? []);
+        var mode = SelectedDecodeMode;
+        var pipeline = BuildActivePipeline();
+        var analyzer = new SessionAnalyzer(pipeline);
+
+        StatusText = $"Re-scoring {photo.BaseName}…";
+
+        var updated = await Task.Run(() =>
+        {
+            var decoded = _previewService.GetOrLoadDecodedImage(existingEval.Asset, mode);
+            return decoded is null ? null : analyzer.EvaluateDecoded(existingEval, decoded, regionsToUse);
+        });
+
+        if (updated is null)
+        {
+            StatusText = $"Could not re-decode {photo.BaseName}.";
+            return;
+        }
+
+        var replacements = new Dictionary<string, ImageEvaluation>(StringComparer.OrdinalIgnoreCase)
+        {
+            [updated.Asset.Id] = updated
+        };
+
+        ApplyReplacementsAndRefresh(replacements);
+        RaisePropertyChanged(nameof(HasManualTarget));
+        RaisePropertyChanged(nameof(CanApplyTargetToBurst));
+        RaisePropertyChanged(nameof(CanPlaceTarget));
+        StatusText = $"Re-scored {photo.BaseName}: {updated.PrimaryRawScore:F1} ({(updated.Metadata?.FocusRegions.Count > 0 ? updated.Metadata.FocusRegions[0].Source : "Top 10%")}, halo {FocusRegionHalo:F2}×)";
+    }
+
+    private void ApplyReplacementsAndRefresh(IReadOnlyDictionary<string, ImageEvaluation> replacements)
+    {
+        if (_baseReport is null || replacements.Count == 0)
+        {
+            return;
+        }
+
+        var criterionOverrides = CriteriaConfigs.ToDictionary(
+            c => c.Id,
+            c => (c.Weight, c.IsRequiredGate, c.Enabled, c.MinRawScore),
+            StringComparer.OrdinalIgnoreCase);
+
+        var updated = SessionAnalyzer.ReplaceEvaluations(
+            _baseReport,
+            replacements,
+            BuildBurstOptions(),
+            BuildSelectionOptions(),
+            ParseOptionalDouble(MinSharpnessText),
+            _manualOverrides,
+            criterionOverrides);
+
+        _baseReport = updated;
+        PopulateFromReport(updated, preserveSelection: true);
+    }
+
+    private CriterionPipeline BuildActivePipeline()
+    {
+        var pipeline = new CriterionPipeline
+        {
+            PrimaryCriterionId = SharpnessCriterion.CriterionIdentifier
+        };
+        pipeline.Add(new SharpnessCriterion(new SharpnessOptions
+        {
+            ScoringMode = SelectedScoringMode,
+            FocusRegionHalo = FocusRegionHalo,
+            IncludeTileMap = true,
+            MinRawScore = ParseOptionalDouble(MinSharpnessText)
+        }));
+        return pipeline;
     }
 
     public void NavigatePhoto(int delta)
