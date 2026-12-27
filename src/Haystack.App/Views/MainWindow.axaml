@@ -71,9 +71,10 @@
             <TextBox Text="{Binding MinBurstPctText}" Watermark="off" Width="56" FontSize="12" />
           </StackPanel>
 
-          <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
-            <TextBlock Text="Min score:" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="12" />
-            <TextBox Text="{Binding MinSharpnessText}" Watermark="off" Width="56" FontSize="12" />
+          <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center"
+                      ToolTip.Tip="Minimum raw sharpness score required to keep a photo (uncheck to disable; synced with Sharpness Min raw)">
+            <CheckBox Content="Min score:" IsChecked="{Binding IsMinScoreEnabled}" FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" MinWidth="0" Padding="4,0,2,0" />
+            <NumericUpDown Value="{Binding MinSharpness}" IsEnabled="{Binding IsMinScoreEnabled}" Minimum="0" Maximum="1000" Increment="0.5" FormatString="0.0" Width="95" FontSize="12" />
           </StackPanel>
 
           <CheckBox Content="Keepers only" IsChecked="{Binding ShowKeepersOnly}" FontSize="12" VerticalAlignment="Center" />
